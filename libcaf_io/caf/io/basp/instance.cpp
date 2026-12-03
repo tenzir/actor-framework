@@ -15,11 +15,13 @@
 #include "caf/detail/assert.hpp"
 #include "caf/detail/default_actor_handle_codec.hpp"
 #include "caf/log/io.hpp"
+#include "caf/mailbox_element.hpp"
 #include "caf/settings.hpp"
 #include "caf/telemetry/histogram.hpp"
 #include "caf/telemetry/timer.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace caf::io::basp {
 
@@ -102,12 +104,13 @@ void instance::flush(const routing_table::route& path) {
   callee_.flush(path.hdl);
 }
 
-void instance::write(scheduler* ctx, const routing_table::route& r, header& hdr,
-                     payload_writer* writer) {
+error instance::write(scheduler* ctx, const routing_table::route& r,
+                      header& hdr, payload_writer* writer) {
   auto lg = log::io::trace("hdr = {}", hdr);
   CAF_ASSERT(hdr.payload_len == 0 || writer != nullptr);
-  write(*sys_, ctx, callee_.get_buffer(r.hdl), hdr, writer);
+  auto err = write(*sys_, ctx, callee_.get_buffer(r.hdl), hdr, writer);
   flush(r);
+  return err;
 }
 
 void instance::add_published_actor(uint16_t port,
@@ -172,18 +175,20 @@ bool instance::dispatch(scheduler* ctx, const strong_actor_ptr& sender,
   if (!path)
     return false;
   auto& source_node = sender ? sender->node() : this_node_;
-  if (dest_node == path->next_hop && source_node == this_node_) {
-    header hdr{message_type::direct_message,
-               flags,
-               0,
-               mid.integer_value(),
-               sender ? sender->id() : invalid_actor_id,
-               dest_actor};
-    auto writer = make_callback([&](binary_serializer& sink) { //
-      return sink.apply(msg);
-    });
-    write(*sys_, ctx, callee_.get_buffer(path->hdl), hdr, &writer);
-  } else {
+  auto& buf = callee_.get_buffer(path->hdl);
+  auto write_message = [&](const message& content) {
+    if (dest_node == path->next_hop && source_node == this_node_) {
+      header hdr{message_type::direct_message,
+                 flags,
+                 0,
+                 mid.integer_value(),
+                 sender ? sender->id() : invalid_actor_id,
+                 dest_actor};
+      auto writer = make_callback([&](binary_serializer& sink) { //
+        return sink.apply(content);
+      });
+      return write(*sys_, ctx, buf, hdr, &writer);
+    }
     header hdr{message_type::routed_message,
                flags,
                0,
@@ -193,47 +198,78 @@ bool instance::dispatch(scheduler* ctx, const strong_actor_ptr& sender,
     auto writer = make_callback([&](binary_serializer& sink) {
       log::io::debug(
         "send routed message: source_node = {} dest_node = {} msg = {}",
-        source_node, dest_node, msg);
+        source_node, dest_node, content);
       return sink.apply(source_node)  //
              && sink.apply(dest_node) //
-             && sink.apply(msg);
+             && sink.apply(content);
     });
-    write(*sys_, ctx, callee_.get_buffer(path->hdl), hdr, &writer);
+    return write(*sys_, ctx, buf, hdr, &writer);
+  };
+  if (auto err = write_message(msg); err.valid()) {
+    // Dropping the message silently would leave a requester waiting forever.
+    if (mid.is_request()) {
+      // The sender of a request is local and awaits a response.
+      if (sender != nullptr)
+        sender->enqueue(make_mailbox_element(nullptr, mid.response_id(),
+                                             std::move(err)),
+                        ctx);
+    } else if (mid.is_response()) {
+      // The receiver of a response is remote and awaits it. Respond with the
+      // error instead, or with a generic one if the error itself fails.
+      if (write_message(make_message(err)).valid()) {
+        auto fallback = write_message(make_message(make_error(
+          sec::serializing_basp_payload_failed,
+          "failed to serialize the response and its serialization error")));
+        // `write` already logged it, and there is nothing left to send.
+        static_cast<void>(fallback);
+      }
+    }
   }
   flush(*path);
   return true;
 }
 
-void instance::write(actor_system& sys, scheduler*, byte_buffer& buf,
-                     header& hdr, payload_writer* pw) {
+error instance::write(actor_system& sys, scheduler*, byte_buffer& buf,
+                      header& hdr, payload_writer* pw) {
   auto lg = log::io::trace("hdr = {}", hdr);
   detail::default_actor_handle_codec codec{sys};
   binary_serializer sink{buf, &codec};
   if (pw != nullptr) {
     // Write the BASP header after the payload.
     auto header_offset = sink.skip(header_size);
+    // Removes the partially written message. Otherwise, the peer would read
+    // the next message from within this one.
+    auto discard = [&](error err) {
+      if (err.empty())
+        err = make_error(sec::serializing_basp_payload_failed);
+      log::io::error("failed to serialize BASP payload: {}", err);
+      buf.resize(header_offset);
+      return err;
+    };
     auto& mm_metrics = sys.middleman().metric_singletons;
     auto t0 = telemetry::timer::clock_type::now();
-    if (!(*pw)(sink)) {
-      log::io::error("{}", sink.get_error());
-      return;
-    }
+    if (!(*pw)(sink))
+      return discard(sink.get_error());
     telemetry::timer::observe(mm_metrics.serialization_time, t0);
     std::array<std::byte, header_size> hdr_buf;
     auto payload_len = buf.size() - (header_offset + header_size);
+    if (payload_len > std::numeric_limits<uint32_t>::max())
+      return discard(make_error(sec::serializing_basp_payload_failed,
+                                "BASP payload exceeds 4 GiB"));
     auto signed_payload_len = static_cast<uint32_t>(payload_len);
     mm_metrics.outbound_messages_size->observe(signed_payload_len);
     hdr.payload_len = static_cast<uint32_t>(payload_len);
     hdr.write_to(hdr_buf);
-    if (!sink.update(header_offset, hdr_buf)) {
-      log::io::error("{}", sink.get_error());
-    }
-    return;
+    if (!sink.update(header_offset, hdr_buf))
+      return discard(sink.get_error());
+    return {};
   }
   // Write header-only messages such as heartbeats.
   if (!sink.apply(hdr)) {
     log::io::error("{}", sink.get_error());
+    return sink.get_error();
   }
+  return {};
 }
 
 void instance::write_server_handshake(scheduler* ctx, byte_buffer& out_buf,
@@ -274,7 +310,8 @@ void instance::write_server_handshake(scheduler* ctx, byte_buffer& out_buf,
              version,
              invalid_actor_id,
              invalid_actor_id};
-  write(*sys_, ctx, out_buf, hdr, &writer);
+  // `write` logs a failure, and nothing waits for this message.
+  static_cast<void>(write(*sys_, ctx, out_buf, hdr, &writer));
 }
 
 void instance::write_client_handshake(scheduler* ctx, byte_buffer& buf) {
@@ -287,7 +324,8 @@ void instance::write_client_handshake(scheduler* ctx, byte_buffer& buf) {
              0,
              invalid_actor_id,
              invalid_actor_id};
-  write(*sys_, ctx, buf, hdr, &writer);
+  // `write` logs a failure, and nothing waits for this message.
+  static_cast<void>(write(*sys_, ctx, buf, hdr, &writer));
 }
 
 void instance::write_monitor_message(scheduler* ctx, byte_buffer& buf,
@@ -297,7 +335,8 @@ void instance::write_monitor_message(scheduler* ctx, byte_buffer& buf,
     return sink.apply(this_node_) && sink.apply(dest_node);
   });
   header hdr{message_type::monitor_message, 0, 0, 0, invalid_actor_id, aid};
-  write(*sys_, ctx, buf, hdr, &writer);
+  // `write` logs a failure, and nothing waits for this message.
+  static_cast<void>(write(*sys_, ctx, buf, hdr, &writer));
 }
 
 void instance::write_down_message(scheduler* ctx, byte_buffer& buf,
@@ -309,14 +348,16 @@ void instance::write_down_message(scheduler* ctx, byte_buffer& buf,
     return sink.apply(this_node_) && sink.apply(dest_node) && sink.apply(rsn);
   });
   header hdr{message_type::down_message, 0, 0, 0, aid, invalid_actor_id};
-  write(*sys_, ctx, buf, hdr, &writer);
+  // `write` logs a failure, and nothing waits for this message.
+  static_cast<void>(write(*sys_, ctx, buf, hdr, &writer));
 }
 
 void instance::write_heartbeat(scheduler* ctx, byte_buffer& buf) {
   auto lg = log::io::trace("");
   header hdr{message_type::heartbeat, 0, 0, 0, invalid_actor_id,
              invalid_actor_id};
-  write(*sys_, ctx, buf, hdr);
+  // `write` logs a failure, and nothing waits for this message.
+  static_cast<void>(write(*sys_, ctx, buf, hdr));
 }
 
 connection_state instance::handle(scheduler* ctx, connection_handle hdl,
