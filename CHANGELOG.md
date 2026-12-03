@@ -150,6 +150,15 @@ is based on [Keep a Changelog](https://keepachangelog.com).
 
 ### Fixed
 
+- When BASP fails to serialize a message, it no longer leaves the partially
+  written message in the output buffer, which made the peer misread the
+  connection. A request that fails to serialize now fails with the serialization
+  error, and a response that fails to serialize reaches the requester as an
+  error. A response that fails to deserialize now reaches the requester as an
+  error instead of being bounced back to the responder. Previously, the
+  requester waited until its timeout, or forever. Messages that fail to
+  deserialize now report the error of the failing type, if it set one, instead
+  of `sec::malformed_message`.
 - Errors that arise during the `with` DSL setup of servers and clients now
   properly call `on_error` (#2026).
 - Fix UBSan finding regarding non-aligned memory allocation when spawning

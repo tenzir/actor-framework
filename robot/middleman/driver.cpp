@@ -15,6 +15,10 @@
 // - rendezvous/ping/pong: publish an actor handle cell at the server, then have
 //   the pong client "register" a pong actor at the cell and the ping client
 //   retrieves the pong actor handle from the cell and sends a message to it
+// - serialization_error, response_serialization_error,
+//   response_deserialization_error: publish a controller actor at the server,
+//   then have the client send a request or receive a response that fails to
+//   serialize or deserialize and check that the request fails with an error
 
 #include <caf/io/middleman.hpp>
 #include <caf/io/publish.hpp>
@@ -46,9 +50,17 @@ struct non_deserializable_t {
   }
 };
 
+struct non_serializable_t {
+  template <typename Inspector>
+  friend bool inspect(Inspector&, non_serializable_t&) {
+    return Inspector::is_loading;
+  }
+};
+
 CAF_BEGIN_TYPE_ID_BLOCK(io_test, caf::first_custom_type_id)
 
   CAF_ADD_TYPE_ID(io_test, (non_deserializable_t))
+  CAF_ADD_TYPE_ID(io_test, (non_serializable_t))
 
 CAF_END_TYPE_ID_BLOCK(io_test)
 
@@ -90,6 +102,8 @@ behavior controller_impl(event_based_actor* self) {
         return std::move(ok.error());
       return {};
     },
+    [](get_atom) { return non_serializable_t{}; },
+    [](put_atom) { return non_deserializable_t{}; },
   };
 }
 
@@ -149,7 +163,9 @@ int server(actor_system& sys, std::string_view mode, uint16_t port) {
     return EXIT_SUCCESS;
   }
   if (mode == "unpublish" || mode == "monitor_node"
-      || mode == "deserialization_error") {
+      || mode == "deserialization_error" || mode == "serialization_error"
+      || mode == "response_serialization_error"
+      || mode == "response_deserialization_error") {
     auto ctrl = sys.spawn(controller_impl);
     auto actual_port = io::publish(ctrl, port, nullptr, true);
     if (!actual_port) {
@@ -310,6 +326,44 @@ int client(actor_system& sys, std::string_view mode, const std::string& host,
                [](const error& reason) {
                  std::cout << "error: " << to_string(reason) << "\n";
                });
+    return EXIT_SUCCESS;
+  }
+  // A message that fails to serialize or deserialize must fail the request
+  // instead of leaving the requester waiting until its timeout.
+  auto print_error = [](const error& reason) {
+    std::cout << "error: " << to_string(reason) << "\n";
+  };
+  if (mode == "serialization_error") {
+    auto ctrl = with_retry([&] { return mm.remote_actor(host, port); });
+    caf::scoped_actor self{sys};
+    self->mail(non_serializable_t{})
+      .request(*ctrl, 5s)
+      .receive([] { std::cout << "server accepted the message?\n"; },
+               print_error);
+    return EXIT_SUCCESS;
+  }
+  if (mode == "response_serialization_error") {
+    auto ctrl = with_retry([&] { return mm.remote_actor(host, port); });
+    caf::scoped_actor self{sys};
+    self->mail(get_atom_v)
+      .request(*ctrl, 5s)
+      .receive(
+        [](const non_serializable_t&) {
+          std::cout << "client received the response?\n";
+        },
+        print_error);
+    return EXIT_SUCCESS;
+  }
+  if (mode == "response_deserialization_error") {
+    auto ctrl = with_retry([&] { return mm.remote_actor(host, port); });
+    caf::scoped_actor self{sys};
+    self->mail(put_atom_v)
+      .request(*ctrl, 5s)
+      .receive(
+        [](const non_deserializable_t&) {
+          std::cout << "client received the response?\n";
+        },
+        print_error);
     return EXIT_SUCCESS;
   }
   if (mode == "pong") {

@@ -118,8 +118,10 @@ public:
 
   /// Sends a BASP message and implicitly flushes the output buffer of `r`.
   /// This function will update `hdr.payload_len` if a payload was written.
-  void write(scheduler* ctx, const routing_table::route& r, header& hdr,
-             payload_writer* writer = nullptr);
+  /// @returns an error if the payload could not be serialized, in which case
+  ///          nothing was written.
+  error write(scheduler* ctx, const routing_table::route& r, header& hdr,
+              payload_writer* writer = nullptr);
 
   /// Adds a new actor to the map of published actors.
   void add_published_actor(uint16_t port, strong_actor_ptr published_actor,
@@ -163,8 +165,10 @@ public:
   }
 
   /// Writes a header followed by its payload to `storage`.
-  static void write(actor_system& sys, scheduler* ctx, byte_buffer& buf,
-                    header& hdr, payload_writer* pw = nullptr);
+  /// @returns an error if the payload could not be serialized, in which case
+  ///          `buf` remains unchanged.
+  static error write(actor_system& sys, scheduler* ctx, byte_buffer& buf,
+                     header& hdr, payload_writer* pw = nullptr);
 
   /// Writes the server handshake containing the information of the
   /// actor published at `port` to `buf`. If `port == none` or

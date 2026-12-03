@@ -45,6 +45,17 @@ ${DE_SERVER_PORT}    55513
 ${DE_BASELINE}=      SEPARATOR=
 ...                  error: malformed_message\n
 
+# Serialization Errors.
+${SE_SERVER_PORT}    55523
+${SE_BASELINE}=      SEPARATOR=
+...                  error: serializing_basp_payload_failed\n
+${RSE_SERVER_PORT}   55524
+${RSE_BASELINE}=     SEPARATOR=
+...                  error: serializing_basp_payload_failed\n
+${RDE_SERVER_PORT}   55525
+${RDE_BASELINE}=     SEPARATOR=
+...                  error: malformed_message\n
+
 # Prometheus.
 ${PR_SERVER_PORT}    55514
 ${PR_HTTP_URL}       http://localhost:55514/metrics
@@ -105,6 +116,30 @@ Deserialization Error
     Run Process    ${BINARY_PATH}  -m  deserialization_error  -p  ${DE_SERVER_PORT}  stdout=app.out
     ${found}=    Get File    app.out
     Should Be Equal As Strings  ${DE_BASELINE}  ${found}  formatter=repr
+
+Test Serialization Error
+    [Tags]    Middleman
+    [Teardown]    Terminate All Processes
+    Start Process    ${BINARY_PATH}  -s  -m  serialization_error  -p  ${SE_SERVER_PORT}
+    Run Process    ${BINARY_PATH}  -m  serialization_error  -p  ${SE_SERVER_PORT}  stdout=app.out
+    ${found}=    Get File    app.out
+    Should Be Equal As Strings  ${SE_BASELINE}  ${found}  formatter=repr
+
+Test Response Serialization Error
+    [Tags]    Middleman
+    [Teardown]    Terminate All Processes
+    Start Process    ${BINARY_PATH}  -s  -m  response_serialization_error  -p  ${RSE_SERVER_PORT}
+    Run Process    ${BINARY_PATH}  -m  response_serialization_error  -p  ${RSE_SERVER_PORT}  stdout=app.out
+    ${found}=    Get File    app.out
+    Should Be Equal As Strings  ${RSE_BASELINE}  ${found}  formatter=repr
+
+Test Response Deserialization Error
+    [Tags]    Middleman
+    [Teardown]    Terminate All Processes
+    Start Process    ${BINARY_PATH}  -s  -m  response_deserialization_error  -p  ${RDE_SERVER_PORT}
+    Run Process    ${BINARY_PATH}  -m  response_deserialization_error  -p  ${RDE_SERVER_PORT}  stdout=app.out
+    ${found}=    Get File    app.out
+    Should Be Equal As Strings  ${RDE_BASELINE}  ${found}  formatter=repr
 
 Prometheus
     [Tags]    Middleman

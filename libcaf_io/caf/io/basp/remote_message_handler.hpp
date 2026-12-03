@@ -101,10 +101,24 @@ public:
     auto& mm_metrics = sys.middleman().metric_singletons;
     auto t0 = telemetry::timer::clock_type::now();
     if (!source.apply(msg)) {
-      log::io::error("failed to read message content: {}", source.get_error());
-      auto ptr = make_mailbox_element(nullptr, mid.response_id(),
-                                      make_error(sec::malformed_message));
-      src->enqueue(std::move(ptr), nullptr);
+      auto err = source.get_error();
+      log::io::error("failed to read message content: {}", err);
+      // Prefer the error of the failing type, which knows what went wrong.
+      if (err.empty())
+        err = make_error(sec::malformed_message);
+      if (mid.is_response()) {
+        // The receiver of a response is local and awaits it. Deliver the error
+        // in place of the response, in order with other messages.
+        guard.disable();
+        dref.queue_->push(ctx, dref.msg_id_, std::move(dst),
+                          make_mailbox_element(std::move(src), mid,
+                                               std::move(err)));
+      } else if (mid.is_request() && src != nullptr) {
+        // The sender of a request is remote and awaits a response.
+        auto ptr = make_mailbox_element(nullptr, mid.response_id(),
+                                        std::move(err));
+        src->enqueue(std::move(ptr), nullptr);
+      }
       return;
     }
     telemetry::timer::observe(mm_metrics.deserialization_time, t0);
